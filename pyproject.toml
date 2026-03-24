@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chrome-tab-recovery"
+version = "0.1.0"
+description = "Recover Chrome windows and tabs from Chromium session backups"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git",
+]
+
+[project.scripts]
+chrome-tab-recovery = "chrome_tab_recovery.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
