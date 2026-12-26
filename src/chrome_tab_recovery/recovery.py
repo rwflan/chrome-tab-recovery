@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import datetime as _dt
 import glob
 import json
 import os
 import pathlib
-import shutil
 import struct
 import subprocess
 from collections import defaultdict
@@ -15,9 +13,6 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 from ccl_chromium_reader.ccl_chromium_snss2 import SessionRestoreIdType, SnssFile, SnssFileType
-
-
-WINDOWS_EPOCH = _dt.datetime(1601, 1, 1)
 
 
 @dataclass
@@ -52,10 +47,6 @@ def chrome_user_data_dir() -> pathlib.Path:
     return pathlib.Path(os.environ["LOCALAPPDATA"]) / "Google" / "Chrome" / "User Data"
 
 
-def default_profile_sessions_dir() -> pathlib.Path:
-    return chrome_user_data_dir() / "Default" / "Sessions"
-
-
 def backup_session_files(root: pathlib.Path | None = None) -> list[pathlib.Path]:
     base = root or chrome_user_data_dir()
     files: list[pathlib.Path] = []
@@ -67,10 +58,6 @@ def backup_session_files(root: pathlib.Path | None = None) -> list[pathlib.Path]
         files.extend(pathlib.Path(match) for match in glob.glob(str(pattern)))
     files = [p for p in files if p.is_file() and p.stat().st_size > 8]
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
-
-
-def _windows_ts_to_iso(raw: int) -> str:
-    return (WINDOWS_EPOCH + _dt.timedelta(microseconds=raw)).isoformat()
 
 
 def reconstruct_session(session_file: pathlib.Path) -> list[WindowState]:
