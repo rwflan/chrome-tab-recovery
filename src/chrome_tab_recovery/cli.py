@@ -7,7 +7,6 @@ import sys
 
 from .recovery import (
     backup_session_files,
-    chrome_user_data_dir,
     export_windows,
     latest_session_file,
     open_windows_in_chrome,
