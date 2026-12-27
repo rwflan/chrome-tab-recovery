@@ -1,0 +1,10 @@
+#!/bin/bash
+# Local CI: runs the tests in a throwaway environment.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+venv="$(mktemp -d)"
+trap 'rm -rf "$venv"' EXIT
+uv venv --quiet --python 3.12 "$venv"
+uv pip install --quiet --python "$venv/bin/python" -e . pytest ruff
+"$venv/bin/ruff" check --isolated .
+"$venv/bin/python" -m pytest -q

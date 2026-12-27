@@ -6,13 +6,19 @@ import os
 import pathlib
 import struct
 import subprocess
+import sys
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from html import escape
-from typing import Iterable
+from typing import BinaryIO
 from urllib.parse import urlparse
 
-from ccl_chromium_reader.ccl_chromium_snss2 import SessionRestoreIdType, SnssFile, SnssFileType
+from ccl_chromium_reader.ccl_chromium_snss2 import NavigationEntry, SessionRestoreIdType
+from ccl_chromium_reader.serialization_formats.ccl_easy_chromium_pickle import (
+    EasyPickleException,
+    EasyPickleIterator,
+)
 
 
 @dataclass
@@ -60,8 +66,30 @@ def backup_session_files(root: pathlib.Path | None = None) -> list[pathlib.Path]
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
+def _records(handle: BinaryIO) -> Iterator[tuple[int, bytes]]:
+    """Yield (command, data) up to the end, or to where a crash cut the file."""
+    while len(raw_length := handle.read(2)) == 2:
+        length, = struct.unpack("<H", raw_length)
+        payload = handle.read(length)
+        if len(payload) != length:
+            return
+        if payload:
+            yield payload[0], payload[1:]
+
+
+def _navigation(data: bytes) -> tuple[int, NavigationState]:
+    command = SessionRestoreIdType.CommandUpdateTabNavigation
+    with EasyPickleIterator(data) as pickle:
+        tab_id = pickle.read_int32()
+        entry = NavigationEntry.from_pickle(pickle, command, 0, tab_id)
+    timestamp = entry.timestamp.isoformat() if entry.timestamp else None
+    return tab_id, NavigationState(index=entry.index, url=entry.url, title=entry.title, timestamp=timestamp)
+
+
 def reconstruct_session(session_file: pathlib.Path) -> list[WindowState]:
-    windows: dict[int, dict] = {}
+    windows: dict[int, dict] = defaultdict(
+        lambda: {"tabs": set(), "selected_tab_index": None, "window_type": None, "bounds": None}
+    )
     tabs: dict[int, dict] = defaultdict(
         lambda: {
             "window": None,
@@ -74,75 +102,54 @@ def reconstruct_session(session_file: pathlib.Path) -> list[WindowState]:
     )
     active_window: int | None = None
 
+    def apply(command: int, data: bytes) -> None:
+        nonlocal active_window
+        if command == SessionRestoreIdType.CommandSetTabWindow.value:
+            window_id, tab_id = struct.unpack("<ii", data)
+            previous = tabs[tab_id]["window"]
+            if previous is not None:
+                windows[previous]["tabs"].discard(tab_id)
+            tabs[tab_id]["window"] = window_id
+            windows[window_id]["tabs"].add(tab_id)
+        elif command == SessionRestoreIdType.CommandSetTabIndexInWindow.value:
+            tab_id, index_in_window = struct.unpack("<ii", data)
+            tabs[tab_id]["index"] = index_in_window
+        elif command == SessionRestoreIdType.CommandSetSelectedNavigationIndex.value:
+            tab_id, nav_index = struct.unpack("<ii", data)
+            tabs[tab_id]["selected_navigation_index"] = nav_index
+        elif command == SessionRestoreIdType.CommandSetSelectedTabInIndex.value:
+            window_id, selected_tab_index = struct.unpack("<ii", data)
+            windows[window_id]["selected_tab_index"] = selected_tab_index
+        elif command == SessionRestoreIdType.CommandSetWindowType.value:
+            window_id, window_type = struct.unpack("<ii", data)
+            windows[window_id]["window_type"] = window_type
+        elif command == SessionRestoreIdType.CommandSetPinnedState.value:
+            # A bool and three bytes of padding, which Chrome does not clear.
+            tab_id, pinned = struct.unpack("<i?3x", data)
+            tabs[tab_id]["pinned"] = pinned
+        elif command == SessionRestoreIdType.CommandSetWindowBounds3.value:
+            window_id, *bounds = struct.unpack("<iiiiii", data)
+            windows[window_id]["bounds"] = tuple(bounds)
+        elif command == SessionRestoreIdType.CommandTabClosed.value:
+            tab_id, *_rest = struct.unpack("<iiii", data)
+            tabs[tab_id]["closed"] = True
+        elif command == SessionRestoreIdType.CommandSetActiveWindow.value:
+            active_window, = struct.unpack("<i", data)
+        elif command == SessionRestoreIdType.CommandUpdateTabNavigation.value:
+            tab_id, navigation = _navigation(data)
+            tabs[tab_id]["navigations"][navigation.index] = navigation
+
+    skipped = 0
     with session_file.open("rb") as handle:
-        header = handle.read(8)
-        if header[0:4] != b"SNSS":
+        if handle.read(8)[0:4] != b"SNSS":
             raise ValueError(f"{session_file} is not an SNSS session file")
-
-        while True:
-            raw_len = handle.read(2)
-            if not raw_len:
-                break
-            record_len, = struct.unpack("<H", raw_len)
-            payload = handle.read(record_len)
-            if len(payload) != record_len:
-                break
-
-            command = payload[0]
-            data = payload[1:]
-
-            if command == SessionRestoreIdType.CommandSetTabWindow.value:
-                window_id, tab_id = struct.unpack("<ii", data)
-                tabs[tab_id]["window"] = window_id
-                windows.setdefault(
-                    window_id,
-                    {"tabs": set(), "selected_tab_index": None, "window_type": None, "bounds": None},
-                )["tabs"].add(tab_id)
-            elif command == SessionRestoreIdType.CommandSetTabIndexInWindow.value:
-                tab_id, index_in_window = struct.unpack("<ii", data)
-                tabs[tab_id]["index"] = index_in_window
-            elif command == SessionRestoreIdType.CommandSetSelectedNavigationIndex.value:
-                tab_id, nav_index = struct.unpack("<ii", data)
-                tabs[tab_id]["selected_navigation_index"] = nav_index
-            elif command == SessionRestoreIdType.CommandSetSelectedTabInIndex.value:
-                window_id, selected_tab_index = struct.unpack("<ii", data)
-                windows.setdefault(
-                    window_id,
-                    {"tabs": set(), "selected_tab_index": None, "window_type": None, "bounds": None},
-                )["selected_tab_index"] = selected_tab_index
-            elif command == SessionRestoreIdType.CommandSetWindowType.value:
-                window_id, window_type = struct.unpack("<ii", data)
-                windows.setdefault(
-                    window_id,
-                    {"tabs": set(), "selected_tab_index": None, "window_type": None, "bounds": None},
-                )["window_type"] = window_type
-            elif command == SessionRestoreIdType.CommandSetPinnedState.value:
-                tab_id, pinned = struct.unpack("<ii", data)
-                tabs[tab_id]["pinned"] = bool(pinned)
-            elif command == SessionRestoreIdType.CommandSetWindowBounds3.value:
-                window_id, left, top, right, bottom, show_state = struct.unpack("<iiiiii", data)
-                windows.setdefault(
-                    window_id,
-                    {"tabs": set(), "selected_tab_index": None, "window_type": None, "bounds": None},
-                )["bounds"] = (left, top, right, bottom, show_state)
-            elif command == SessionRestoreIdType.CommandTabClosed.value:
-                tab_id, *_rest = struct.unpack("<iiii", data)
-                tabs[tab_id]["closed"] = True
-            elif command == SessionRestoreIdType.CommandSetActiveWindow.value:
-                active_window, = struct.unpack("<i", data)
-
-    with session_file.open("rb") as handle:
-        snss = SnssFile(SnssFileType.Session, handle)
-        for command in snss.iter_session_commands():
-            if command.id_type != SessionRestoreIdType.CommandUpdateTabNavigation:
-                continue
-            timestamp = command.timestamp.isoformat() if command.timestamp else None
-            tabs[command.session_id]["navigations"][command.index] = NavigationState(
-                index=command.index,
-                url=command.url,
-                title=command.title,
-                timestamp=timestamp,
-            )
+        for command, data in _records(handle):
+            try:
+                apply(command, data)
+            except (struct.error, EasyPickleException, ValueError, KeyError, OverflowError):
+                skipped += 1
+    if skipped:
+        print(f"Skipped {skipped} damaged records in {session_file}", file=sys.stderr)
 
     recovered: list[WindowState] = []
     for window_id, window in sorted(windows.items()):
@@ -202,9 +209,7 @@ def _keep_url(url: str) -> bool:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         return False
-    if parsed.netloc.lower() in {"accounts.google.com", "www.google.com", "google.com"}:
-        return False
-    return True
+    return parsed.netloc.lower() not in {"accounts.google.com", "www.google.com", "google.com"}
 
 
 def export_windows(windows: Iterable[WindowState], output_dir: pathlib.Path) -> pathlib.Path:
